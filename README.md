@@ -6,7 +6,7 @@ Give an Orca agent a way to send one task to [ChatGPT Skydive](https://help.open
 orca-skydive "In Calculator, calculate 47 times 19 and leave the result visible."
 ```
 
-The command uses Orca's local accessibility controls to open the Skydive launcher, type your request, check the focused draft, and press Return. It watches for Skydive to start working and return to idle. The [agent skill](SKILL.md) tells the calling agent to check the result in the target app. In this example, Calculator should show **893**.
+The command uses Orca's local accessibility controls to open the Skydive launcher, type your request, verify the exact text in the Instructions field, and press Return. It watches for Skydive to start working and return to idle. The [agent skill](SKILL.md) tells the calling agent to check the result in the target app. In this example, Calculator should show **893**.
 
 ## Set up
 
@@ -44,8 +44,9 @@ Review the draft in Skydive. Submit or clear it there before sending another tas
 
 | Option | Behavior |
 | --- | --- |
-| `--draft` | Type and verify the prompt, then stop before Return. |
+| `--draft` | Write directly to the Instructions field and verify the text. Leave it for review. |
 | `--status` | Inspect the launcher without opening it. |
+| `--foreground` | Let Orca bring Skydive forward for a new submission. This can move the pointer and take keyboard focus. |
 | `--timeout 180` | Observe for up to 180 seconds after submission. The default is 120 seconds. |
 | `-` | Read the prompt from standard input. Use one printable line of 1–500 characters. |
 
@@ -60,6 +61,8 @@ A typical run prints one JSON object per line.
 ```
 
 **Check the target app before declaring success.** The launcher can return to idle after an error, and the command doesn't capture Skydive's final answer. If the bridge misses the working state within six seconds or times out, inspect the desktop before retrying. Skydive can keep running after the command exits. Use **Stop** in Skydive to interrupt it.
+
+If a draft stays visible after Return, check whether the task started. If the draft is correct and the task hasn't started, you can submit it manually. The command never sends a second Return. For a new task with an empty launcher, you can try `--foreground` if background input failed. macOS can still refuse to focus the floating panel.
 
 Keep the target visible and avoid competing actions on the same desktop. Leave credentials and sensitive decisions to the person at the Mac. This is an unofficial UI integration. Changes to the launcher or Orca's accessibility output can break detection.
 

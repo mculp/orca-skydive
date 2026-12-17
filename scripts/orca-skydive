@@ -1,127 +1,184 @@
 #!/usr/bin/env python3
 """Delegate one visible Mac task to Skydive using Orca."""
-import argparse, fcntl, json, os, re, subprocess, sys, tempfile, time
+import argparse
+import fcntl
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+import time
 from pathlib import Path
 
 sky = "com.openai.sky.dive"
 chat = "com.openai.codex"
 cli = os.environ.get("ORCA_CLI_COMMAND") or "/usr/local/bin/orca"
 
-def call(action="get-app-state", *args, app=sky, data=None):
-    p = subprocess.run([cli,"computer",action,"--environment","local","--app",app,
-                        *args,"--no-screenshot","--json"], input=data, text=True,
-                       capture_output=True,timeout=20)
+# Only match numbered accessibility nodes. A focus footer may be missing or stale.
+FIELD = re.compile(
+    r"^[ \t]*(\d+) text entry area \(settable\) Instructions(?: (.*))?, Placeholder: Control computer$",
+    re.MULTILINE,
+)
+WORKING = re.compile(r"^[ \t]*\d+ container Working\b", re.MULTILINE | re.IGNORECASE)
+SPEAK = re.compile(r"^[ \t]*\d+ button Speak to Skydive$", re.MULTILINE)
+
+
+def call(action="get-app-state", *args, app=sky, data=None, wid=None, foreground=False):
+    cmd = [cli, "computer", action, "--environment", "local", "--app", app]
+    if wid is not None:
+        cmd.extend(["--window-id", str(wid)])
+    if action != "get-app-state":
+        if wid is None:
+            raise RuntimeError("Refusing to act without a window ID")
+        cmd.append("--full-tree")
+    if foreground:
+        cmd.append("--restore-window")
+    p = subprocess.run([*cmd, *args, "--no-screenshot", "--json"], input=data,
+                       text=True, capture_output=True, timeout=20)
     if not p.stdout:
         raise RuntimeError(p.stderr[:200] or "No response from Orca")
-    d=json.loads(p.stdout)
+    d = json.loads(p.stdout)
     if not d.get("ok"):
-        e=d["error"]
-        raise RuntimeError(e["code"]+" "+e["message"])
-    s=d["result"]["snapshot"]
-    if s["app"]["bundleId"]!=app:
+        e = d["error"]
+        raise RuntimeError(e["code"] + " " + e["message"])
+    s = d["result"]["snapshot"]
+    if s["app"]["bundleId"] != app:
         raise RuntimeError("Unexpected application")
+    if wid is not None and s["window"]["id"] != wid:
+        raise RuntimeError("Window changed. Inspect before retrying.")
     return s
 
-def launcher(open_it):
+
+def launcher(open_it, wid=None):
     try:
-        s=call()
-        if s["window"]["title"]=="Skydive Launcher" and not s["window"].get("isOffscreen"):
+        s = call(wid=wid)
+        window = s["window"]
+        if (window["title"] == "Skydive Launcher" and not window.get("isOffscreen")
+                and not window.get("isMinimized")):
             return s
     except RuntimeError as e:
-        if not str(e).startswith(("window_not_found","app_not_found","app_not_running","no_window")):
+        if not str(e).startswith(("window_not_found", "app_not_found", "app_not_running", "no_window")):
             raise
     if not open_it:
         raise RuntimeError("Launcher unavailable")
-    t=call(app=chat)["treeText"]
-    ids=re.findall(r"(?m)^\s*(\d+) button (?:\(collapsed\) )?Open Skydive$",t)
-    if len(ids)!=1:
+    sidebar = call(app=chat)
+    ids = re.findall(r"(?m)^\s*(\d+) button (?:\(collapsed\) )?Open Skydive$", sidebar["treeText"])
+    if len(ids) != 1:
         raise RuntimeError("Open Skydive from the ChatGPT sidebar first")
-    call("click","--element-index",ids[0],app=chat)
-    time.sleep(.6)
+    call("click", "--element-index", ids[0], app=chat, wid=sidebar["window"]["id"])
+    # The window can appear before the Instructions field has loaded.
     for _ in range(12):
         try:
-            return launcher(False)
-        except RuntimeError:
-            time.sleep(.25)
+            s = launcher(False)
+            if status(s) != "unknown":
+                return s
+        except RuntimeError as exc:
+            if str(exc) != "Launcher unavailable":
+                raise
+        time.sleep(.25)
     raise RuntimeError("Could not confirm launcher opened")
 
-def status(s):
-    t=s["treeText"]
-    if re.search(r"(?im)^\s*\d+ container Working\b",t):
-        return "working"
-    if "Placeholder: Control computer" not in t or s["window"]["title"]!="Skydive Launcher":
-        return "unknown"
-    if "Instructions, Placeholder: Control computer" not in t:
-        return "draft"
-    if s["elementCount"]==6 and "button Speak to Skydive" in t and "text Control computer" in t:
-        return "idle"
-    return "needs_attention"
 
-def emit(state,**extra):
-    print(json.dumps(dict(state=state,**extra)),flush=True)
+def instructions(s):
+    matches = list(FIELD.finditer(s["treeText"]))
+    return matches[0] if len(matches) == 1 else None
+
+
+def status(s):
+    if (s["window"]["title"] != "Skydive Launcher" or s.get("treeDiff") is not None
+            or s.get("truncation", {}).get("truncated")):
+        return "unknown"
+    text = s["treeText"]
+    if WORKING.search(text):
+        return "working"
+    field = instructions(s)
+    if not field:
+        return "unknown"
+    if field[2] is not None:
+        return "draft"
+    if (int(field[1]) in s.get("disabledElementIndexes", []) or not SPEAK.search(text)
+            or re.search(r"(?m)^[ \t]*\d+ (?:alert\b|button (?:Retry|Resume|Continue)$)", text)):
+        return "needs_attention"
+    return "idle"
+
+
+def emit(state, **extra):
+    print(json.dumps(dict(state=state, **extra)), flush=True)
+
 
 def run(a):
     if a.status:
         emit(status(launcher(False)))
         return
-    prompt=sys.stdin.read().rstrip("\n") if a.prompt=="-" else a.prompt
-    if not prompt or not prompt.strip() or not prompt.isprintable() or len(prompt)>500:
+    prompt = sys.stdin.read().rstrip("\n") if a.prompt == "-" else a.prompt
+    if not prompt.strip() or not prompt.isprintable() or len(prompt) > 500:
         raise RuntimeError("Use one printable line of 1–500 characters")
-    s=launcher(True)
-    if status(s)!="idle":
-        raise RuntimeError("Launcher is "+status(s)+". No text sent.")
-    wid=s["window"]["id"]
-    idx=re.search(r"(\d+) text entry area \(settable\) Instructions,",s["treeText"])
-    if not idx:
-        raise RuntimeError("No instruction field")
-    call("click","--element-index",idx[1])
-    s=launcher(False)
-    if s["window"]["id"]!=wid or status(s)!="idle":
-        raise RuntimeError("Launcher changed before typing")
-    call("type-text","--text-stdin",data=prompt)
-    s=launcher(False)
-    expected="text entry area (settable) Instructions "+prompt+", Placeholder: Control computer"
-    if s["window"]["id"]!=wid or not re.search(r"(?m)^The focused UI element is \d+ "+re.escape(expected)+r"\.$",s["treeText"]) or "container Working" in s["treeText"]:
-        raise RuntimeError("Could not verify focused draft. Inspect Skydive. Return was not pressed.")
+    s = launcher(True)
+    state = status(s)
+    if state != "idle":
+        raise RuntimeError("Launcher is " + state + ". No text sent.")
+    wid = s["window"]["id"]
+    if not a.draft:
+        call("click", "--element-index", instructions(s)[1], wid=wid, foreground=a.foreground)
+        s = launcher(False, wid)
+        if s["window"]["id"] != wid or status(s) != "idle":
+            raise RuntimeError("Launcher changed before typing")
+    # Read the current index again after a click. Hover controls can appear here.
+    call("type-text", "--element-index", instructions(s)[1], "--text-stdin", data=prompt, wid=wid)
+    s = launcher(False, wid)
+    if s["window"]["id"] != wid or status(s) != "draft" or instructions(s)[2] != prompt:
+        raise RuntimeError("Could not verify Instructions. Inspect Skydive. Return was not pressed.")
     if a.draft:
         emit("draft_verified")
         return
     emit("submitting")
-    s=call("press-key","--key","Return")
-    deadline=time.monotonic()+a.timeout
-    working=False
+    try:
+        s = call("press-key", "--key", "Return", wid=wid, foreground=a.foreground)
+    except RuntimeError as exc:
+        if str(exc).startswith(("window_not_focused", "background_unavailable")):
+            raise RuntimeError("Orca could not focus Skydive. Inspect the draft and submit it "
+                               "manually if still present. No automatic retry.") from exc
+        raise
+    start = time.monotonic()
+    working = False
     while True:
-        state=status(s)
-        if state=="working" and not working:
-            working=True
-            emit("working")
-        if working and state=="idle":
-            emit("returned_to_idle",outcome="unverified")
-            return
-        if time.monotonic()>deadline or (not working and time.monotonic()>deadline-a.timeout+6):
-            raise RuntimeError("Last state "+state+". Inspect the task before retrying. No cancellation sent.")
-        time.sleep(.4)
-        s=launcher(False)
-        if s["window"]["id"]!=wid:
+        if s["window"]["id"] != wid:
             raise RuntimeError("Launcher changed. Inspect before retrying.")
+        state = status(s)
+        if state == "working" and not working:
+            working = True
+            emit("working")
+        if working and state == "idle":
+            emit("returned_to_idle", outcome="unverified")
+            return
+        if time.monotonic() - start >= (a.timeout if working else min(6, a.timeout)):
+            if not working and state == "draft":
+                raise RuntimeError("Skydive still shows a draft. Inspect it before submitting "
+                                   "manually. Working was never observed.")
+            raise RuntimeError("Last state " + state + ". Inspect the task before retrying. No cancellation sent.")
+        time.sleep(.4)
+        s = launcher(False, wid)
 
-if __name__=="__main__":
-    parser=argparse.ArgumentParser(description=__doc__)
-    mode=parser.add_mutually_exclusive_group()
-    mode.add_argument("--status",action="store_true",help="inspect launcher without opening it")
-    mode.add_argument("--draft",action="store_true",help="type only, leave for review")
-    parser.add_argument("--timeout",type=int,default=120,help="seconds to observe after submitting")
-    parser.add_argument("prompt",nargs="?",help="one task, or - for stdin")
-    a=parser.parse_args()
-    if a.status==bool(a.prompt) or a.timeout<1:
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--status", action="store_true", help="inspect launcher without opening it")
+    mode.add_argument("--draft", action="store_true", help="type only, leave for review")
+    mode.add_argument("--foreground", action="store_true", help="allow Orca to bring Skydive forward to submit")
+    parser.add_argument("--timeout", type=int, default=120, help="seconds to observe after submitting")
+    parser.add_argument("prompt", nargs="?", help="one task, or - for stdin")
+    a = parser.parse_args()
+    if a.status == bool(a.prompt) or a.timeout < 1:
         parser.error("Supply either --status or a task, and a positive timeout")
     try:
-        with (Path(tempfile.gettempdir())/("orca-skydive-%d.lock"%os.getuid())).open("a") as lock:
-            fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+        with (Path(tempfile.gettempdir()) / ("orca-skydive-%d.lock" % os.getuid())).open("a") as lock:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
             run(a)
     except BlockingIOError:
         emit("busy")
         sys.exit(2)
-    except (OSError,RuntimeError,ValueError,KeyError,subprocess.TimeoutExpired) as e:
-        emit("check_launcher",reason=str(e))
+    except (OSError, RuntimeError, ValueError, KeyError, subprocess.TimeoutExpired) as e:
+        emit("check_launcher", reason=str(e))
         sys.exit(1)
