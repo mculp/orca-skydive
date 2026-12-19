@@ -162,7 +162,11 @@ def run(a):
 
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description=__doc__)
+    if sys.argv[1:2] == ["--terra"]:
+        driver = Path(__file__).resolve().with_name("orca-terra")
+        os.execv(sys.executable, [sys.executable, str(driver), *sys.argv[2:]])
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     epilog="Direct OpenAI API mode: orca-skydive --terra --help")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--status", action="store_true", help="inspect launcher without opening it")
     mode.add_argument("--draft", action="store_true", help="type only, leave for review")
